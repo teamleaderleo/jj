@@ -1,0 +1,150 @@
+name: Publish AppleDouble table-head repair
+
+on:
+  push:
+    branches:
+      - execution/appledouble-table-heads-publish
+    paths:
+      - .github/workflows/publish-appledouble-table-heads.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Check out clean repair branch
+        uses: actions/checkout@v4
+        with:
+          ref: repair/appledouble-table-heads
+          fetch-depth: 0
+
+      - name: Apply bounded table-head filter and tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+
+          path = Path('lib/src/stacked_table.rs')
+          source = path.read_text(encoding='utf-8')
+
+          old_const = '''// BLAKE2b-512 hash length in hex string
+          const SEGMENT_FILE_NAME_LENGTH: usize = 64 * 2;
+          '''
+          new_const = '''// BLAKE2b-512 hash length in hex string
+          const SEGMENT_FILE_NAME_LENGTH: usize = 64 * 2;
+
+          fn is_valid_segment_file_name(name: &str) -> bool {
+              name.len() == SEGMENT_FILE_NAME_LENGTH
+                  && name.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+          }
+          '''
+          if source.count(old_const) != 1:
+              raise SystemExit(f'expected one segment-name constant, found {source.count(old_const)}')
+          source = source.replace(old_const, new_const, 1)
+
+          old_heads = '''    fn get_head_tables(&self) -> TableStoreResult<Vec<Arc<ReadonlyTable>>> {
+              let mut tables = vec![];
+              for head_entry in
+                  std::fs::read_dir(self.dir.join("heads")).map_err(TableStoreError::LoadHeads)?
+              {
+                  let head_file_name = head_entry.map_err(TableStoreError::LoadHeads)?.file_name();
+                  let table = self.load_table(head_file_name.to_str().unwrap().to_string())?;
+                  tables.push(table);
+              }
+              Ok(tables)
+          }
+          '''
+          new_heads = '''    fn get_head_tables(&self) -> TableStoreResult<Vec<Arc<ReadonlyTable>>> {
+              let mut tables = vec![];
+              for head_entry in
+                  std::fs::read_dir(self.dir.join("heads")).map_err(TableStoreError::LoadHeads)?
+              {
+                  let head_file_name = head_entry.map_err(TableStoreError::LoadHeads)?.file_name();
+                  let Some(table_name) = head_file_name
+                      .to_str()
+                      .filter(|name| is_valid_segment_file_name(name))
+                  else {
+                      continue;
+                  };
+                  let table = self.load_table(table_name.to_owned())?;
+                  tables.push(table);
+              }
+              Ok(tables)
+          }
+          '''
+          if source.count(old_heads) != 1:
+              raise SystemExit(f'expected one table-head loader, found {source.count(old_heads)}')
+          source = source.replace(old_heads, new_heads, 1)
+
+          anchor = '''    #[test_case(false; "memory")]
+              #[test_case(true; "file")]
+              fn stacked_table_empty(on_disk: bool) -> TestResult {
+          '''
+          tests = '''    #[test]
+              fn stacked_table_ignores_non_segment_heads() -> TestResult {
+                  let temp_dir = new_temp_dir();
+                  let store = TableStore::init(temp_dir.path().to_path_buf(), 3);
+                  let table = store.get_head()?;
+                  let table_name = table.name().to_owned();
+                  let heads_dir = temp_dir.path().join("heads");
+
+                  fs::write(heads_dir.join(format!("._{table_name}")), "sidecar")?;
+                  fs::write(
+                      heads_dir.join("g".repeat(SEGMENT_FILE_NAME_LENGTH)),
+                      "unrelated metadata",
+                  )?;
+
+                  let loaded = store.get_head()?;
+                  assert_eq!(loaded.name(), table_name);
+                  Ok(())
+              }
+
+              #[test]
+              fn stacked_table_reports_valid_looking_corrupt_head() -> TestResult {
+                  let temp_dir = new_temp_dir();
+                  let store = TableStore::init(temp_dir.path().to_path_buf(), 3);
+                  let table_name = "a".repeat(SEGMENT_FILE_NAME_LENGTH);
+                  fs::write(temp_dir.path().join("heads").join(&table_name), "")?;
+
+                  let err = match store.get_head() {
+                      Ok(_) => panic!("valid-looking missing segment should fail"),
+                      Err(err) => err,
+                  };
+                  match err {
+                      TableStoreError::LoadSegment { name, .. } => assert_eq!(name, table_name),
+                      err => panic!("unexpected error: {err:?}"),
+                  }
+                  Ok(())
+              }
+
+              #[test_case(false; "memory")]
+              #[test_case(true; "file")]
+              fn stacked_table_empty(on_disk: bool) -> TestResult {
+          '''
+          if source.count(anchor) != 1:
+              raise SystemExit(f'expected one empty-table test anchor, found {source.count(anchor)}')
+          source = source.replace(anchor, tests, 1)
+          path.write_text(source, encoding='utf-8')
+          PY
+
+          cargo fmt --all
+          git diff --check
+          test "$(git diff --name-only)" = "lib/src/stacked_table.rs"
+
+      - name: Run focused regression tests
+        run: cargo test -p jj-lib stacked_table::tests:: -- --nocapture
+
+      - name: Commit real source candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name github-actions[bot]
+          git config user.email 41898282+github-actions[bot]@users.noreply.github.com
+          git add lib/src/stacked_table.rs
+          git commit -m "Ignore non-segment table head files"
+          git push origin HEAD:repair/appledouble-table-heads
