@@ -1,9 +1,9 @@
 name: Publish AppleDouble table-head repair
 
 on:
-  push:
+  pull_request:
     branches:
-      - execution/appledouble-table-heads-publish
+      - main
     paths:
       - .github/workflows/publish-appledouble-table-heads.yml
   workflow_dispatch:
